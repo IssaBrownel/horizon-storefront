@@ -1185,8 +1185,8 @@ function renderCartPage(statusMessage = "") {
             <div class="summary-line"><span>Subtotal</span><strong>${formatPrice(total)}</strong></div>
             <div class="summary-divider"></div>
             <div class="summary-total"><span>Estimated Total</span><strong>${formatPrice(total)}</strong></div>
-            <button class="checkout-button" type="button" data-complete-purchase>Complete Demo Purchase</button>
-            <p class="checkout-note" id="checkoutNote">Demo only: no payment is processed. Buy different games to earn profile badges.</p>
+            <button class="checkout-button" type="button" data-complete-purchase>Continue to Secure Checkout</button>
+            <p class="checkout-note" id="checkoutNote">You will complete payment securely with Stripe.</p>
           </aside>
         </div>`
       : `<div class="empty-state"><p>Your cart is empty.</p><a class="route-button" href="?page=home#games">Explore games</a></div>`}
@@ -1266,81 +1266,97 @@ function renderOrderConfirmation(orderId) {
         <div class="order-items-heading"><div><p class="eyebrow">Order details</p><h2>Items in this shipment</h2></div><strong>$${Number(order.total).toFixed(2)}</strong></div>
         ${itemRows}
       </section>
-      <p class="order-demo-note">Demo storefront: this is a simulated order and tracking number. No payment or shipment was created.</p>
+      <p class="order-demo-note">Payment has been processed securely by Stripe. Physical shipment fulfillment is not yet connected.</p>
       <div class="order-actions"><a class="route-button" href="?page=collection">Go to your library <span aria-hidden="true">→</span></a><a class="auth-text-button" href="?page=home#games">Continue shopping</a></div>
     </section>
   `;
 }
 
-function completeDemoPurchase() {
+async function completeCheckoutPurchase() {
   if (!cartItems.length) return;
+  const button = document.querySelector("[data-complete-purchase]");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Opening secure checkout...";
+  }
+  try {
+    const response = await fetch("/api/payments/checkout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify({
+        items: cartItems.map(item => ({
+          gameId: games[item.gameIndex].id,
+          format: item.format,
+          quantity: item.quantity
+        }))
+      })
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Stripe checkout could not be opened.");
+    window.location.assign(data.url);
+  } catch (error) {
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Continue to Secure Checkout";
+    }
+    renderCartPage(error.message);
+  }
+}
 
-  const purchasedItems = cartItems.map(item => ({ ...item }));
-  const physicalItems = purchasedItems.filter(item => item.format !== "digital");
-  const digitalItems = purchasedItems.filter(item => item.format === "digital");
-  const previousPurchases = [...purchasedGameIds];
-  const previousDigitalIds = [...digitalGameIds];
-  const previousOrders = [...orderRecords];
-  const previousBadges = badgesForPurchases(previousPurchases);
-  const purchasedIds = purchasedItems.map(item => games[item.gameIndex].id);
-  const purchasedDigitalIds = digitalItems.map(item => games[item.gameIndex].id);
-  purchasedGameIds = [...new Set([...purchasedGameIds, ...purchasedIds])];
-  digitalGameIds = [...new Set([...digitalGameIds, ...purchasedDigitalIds])];
-  const order = physicalItems.length ? createPhysicalOrder(physicalItems) : null;
-  if (order) orderRecords = [order, ...orderRecords];
-  if (!savePurchasedGameIds() || !saveDigitalGameIds() || (order && !saveOrderRecords())) {
-    purchasedGameIds = previousPurchases;
-    digitalGameIds = previousDigitalIds;
-    orderRecords = previousOrders;
-    savePurchasedGameIds();
-    saveDigitalGameIds();
-    saveOrderRecords();
-    renderCartPage("Your demo purchase couldn't be saved in this browser. Please try again.");
+async function renderPaymentSuccess() {
+  const sessionId = new URLSearchParams(location.search).get("session_id");
+  routePage.innerHTML = `<div class="empty-state"><h1 class="route-title">Verifying payment...</h1><p>Please wait while Stripe confirms your order.</p></div>`;
+  if (!sessionId) {
+    routePage.innerHTML = `<div class="empty-state"><h1 class="route-title">Payment session missing</h1><p>Return to the store and try checkout again.</p></div>`;
     return;
   }
+  try {
+    const response = await fetch(`/api/payments/session/${encodeURIComponent(sessionId)}`, { credentials: "include" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "The payment could not be verified.");
+    if (!data.paid) throw new Error("Payment is still processing. You will receive an order update after Stripe confirms it.");
 
-  const earnedBadges = badgesForPurchases(purchasedGameIds);
-  const newBadges = earnedBadges.filter(badge => !previousBadges.includes(badge));
-  let profileWarning = "";
-  if (profile) {
-    profile = {
-      ...profile,
-      purchasedGameIds: [...purchasedGameIds],
-      badges: earnedBadges,
-      unlockedGames: [...new Set([...(profile.unlockedGames || []), ...titlesForPurchases(purchasedGameIds)])]
-    };
-    if (!saveProfile()) {
-      profileWarning = " Your purchase was saved, but your profile couldn't be synced.";
+    const purchasedIds = [];
+    const digitalIds = [];
+    const physicalItems = [];
+    for (const item of data.items || []) {
+      const game = games.find(candidate => candidate.id === item.gameId);
+      if (!game) continue;
+      purchasedIds.push(game.id);
+      if (item.format === "digital") {
+        digitalIds.push(game.id);
+      } else {
+        physicalItems.push({
+          gameIndex: games.indexOf(game),
+          quantity: item.quantity,
+          format: "physical",
+          salePrice: item.unitAmount / 100
+        });
+      }
     }
-  }
+    purchasedGameIds = [...new Set([...purchasedGameIds, ...purchasedIds])];
+    digitalGameIds = [...new Set([...digitalGameIds, ...digitalIds])];
+    savePurchasedGameIds();
+    saveDigitalGameIds();
 
-  cartItems.length = 0;
-  updateCartCount();
-  const orderRoute = order
-    ? `?page=order-confirmation&order=${encodeURIComponent(order.id)}`
-    : "";
-  if (order) {
-    addNotification("Order placed", `Your physical order ${order.id} is being prepared.`, orderRoute);
+    const order = physicalItems.length ? createPhysicalOrder(physicalItems) : null;
+    if (order) {
+      orderRecords = [order, ...orderRecords];
+      saveOrderRecords();
+      addNotification("Order placed", `Your paid physical order ${order.id} is being prepared.`, `?page=order-confirmation&order=${encodeURIComponent(order.id)}`);
+      const url = new URL(location.href);
+      url.searchParams.set("page", "order-confirmation");
+      url.searchParams.set("order", order.id);
+      url.hash = "";
+      history.pushState({ page: "order-confirmation" }, "", url);
+      renderRoute();
+    } else {
+      navigateTo("collection");
+    }
+  } catch (error) {
+    routePage.innerHTML = `<div class="empty-state"><h1 class="route-title">Payment verification</h1><p>${escapeHtml(error.message)}</p><a class="route-button" href="?page=collection">Go to your library</a></div>`;
   }
-  [...new Set(purchasedDigitalIds)].forEach(gameId => {
-    const game = games.find(candidate => candidate.id === gameId);
-    if (game) addNotification("Added to your library", `${game.title} was placed in your library.`, "?page=collection");
-  });
-  if (newBadges.length) {
-    addNotification("Purchase reward unlocked", `You earned ${newBadges.join(" and ")}.`, "?page=profile");
-  }
-  if (order) {
-    const url = new URL(location.href);
-    url.searchParams.set("page", "order-confirmation");
-    url.searchParams.set("order", order.id);
-    url.hash = "";
-    history.pushState({ page: "order-confirmation" }, "", url);
-    renderRoute();
-    window.scrollTo(0, 0);
-  } else {
-    navigateTo("collection");
-  }
-  if (profileWarning) console.warn(profileWarning);
 }
 
 function renderSignupPage() {
@@ -1702,7 +1718,7 @@ function renderDealsPage() {
         <div class="deals-section-heading"><div><h2 id="popularDealsTitle">Popular Discounted Games</h2><p>Top picks, marked down for a limited time.</p></div></div>
         <div class="deal-grid deal-grid-popular" id="popularDealsGrid">${renderDealCards(gameDeals)}</div>
       </section>
-      <p class="deals-demo-note">Demo storefront: sale prices and countdowns are examples. No payment is processed.</p>
+      <p class="deals-demo-note">Promotional prices are examples. Checkout is processed securely through Stripe.</p>
     </div>
   `;
   updateDealsCountdown();
@@ -1749,7 +1765,7 @@ function renderSettingsTabContent() {
   const content = {
     Privacy: ["Privacy", "Your profile and account details are only shown in your signed-in Horizon session. Public profile sharing is not enabled in this demo."],
     Notifications: ["Notifications", "Horizon email notifications are not enabled. Sign-in codes are only sent when you request them."],
-    Payments: ["Payments", "No payment methods are stored. Checkout is a demo flow and does not process real payments."],
+    Payments: ["Payments", "Payments are processed securely by Stripe. Horizon does not store card details."],
     Appearance: ["Appearance", "Horizon currently uses the dark storefront theme."],
     About: ["About Horizon", "Horizon is a gaming storefront prototype with a local demo cart, game library, and player profiles."]
   }[activeSettingsTab];
@@ -1896,6 +1912,8 @@ function renderRoute() {
 
   if (page === "cart") {
     routePage.innerHTML = "";
+  } else if (page === "payment-success") {
+    renderPaymentSuccess();
   } else if (page === "order-confirmation") {
     renderOrderConfirmation(new URLSearchParams(location.search).get("order"));
   } else if (page === "deals") {
@@ -2187,7 +2205,7 @@ routePage.addEventListener("click", event => {
 
   const completePurchaseButton = event.target.closest("[data-complete-purchase]");
   if (completePurchaseButton) {
-    completeDemoPurchase();
+    completeCheckoutPurchase();
     return;
   }
 

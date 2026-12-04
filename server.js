@@ -6,6 +6,7 @@ const path = require("node:path");
 const express = require("express");
 const Database = require("better-sqlite3");
 const nodemailer = require("nodemailer");
+const Stripe = require("stripe");
 const { SignJWT, importPKCS8, createRemoteJWKSet, jwtVerify } = require("jose");
 
 const app = express();
@@ -18,6 +19,18 @@ const resendDelayMs = 42 * 1000;
 const maxCodeAttempts = 5;
 const requestLimits = new Map();
 let mailTransport;
+let stripeClient;
+
+const storefrontCatalog = {
+  northbound: { title: "Northbound", physical: 4900, digital: 3900 },
+  "the-last-harbor": { title: "The Last Harbor", physical: 5900, digital: 4400 },
+  "rally-24": { title: "Rally 24", physical: 6900, digital: 5900 },
+  "stone-and-sky": { title: "Stone & Sky", physical: null, digital: 2900 },
+  "red-current": { title: "Red Current", physical: 5900, digital: 4900 },
+  "field-notes": { title: "Field Notes", physical: null, digital: 1900 },
+  crownfall: { title: "Crownfall", physical: 6900, digital: 5900 },
+  "grand-theft-auto-vi": { title: "Grand Theft Auto VI", physical: 6900, digital: 5900 }
+};
 
 const databasePath = process.env.DATABASE_PATH || path.join(__dirname, "data", "horizon.sqlite");
 fs.mkdirSync(path.dirname(databasePath), { recursive: true });
@@ -65,6 +78,18 @@ database.exec(`
     provider TEXT NOT NULL,
     intent TEXT NOT NULL,
     nonce TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS paid_orders (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL UNIQUE,
+    payment_intent_id TEXT,
+    user_id TEXT,
+    status TEXT NOT NULL,
+    amount_total INTEGER NOT NULL,
+    currency TEXT NOT NULL,
+    items_json TEXT NOT NULL,
+    customer_email TEXT,
     created_at INTEGER NOT NULL
   );
 `);
@@ -287,6 +312,46 @@ app.use((req, res, next) => {
   res.setHeader("X-Frame-Options", "DENY");
   next();
 });
+
+function getStripeClient() {
+  if (!process.env.STRIPE_SECRET_KEY) throw httpError(503, "Stripe payments are not configured.");
+  if (!stripeClient) stripeClient = new Stripe(process.env.STRIPE_SECRET_KEY);
+  return stripeClient;
+}
+
+app.post("/api/payments/webhook", express.raw({ type: "application/json" }), asyncRoute(async (req, res) => {
+  const stripe = getStripeClient();
+  const signature = req.headers["stripe-signature"];
+  if (!signature || !process.env.STRIPE_WEBHOOK_SECRET) throw httpError(400, "Invalid Stripe webhook configuration.");
+  const event = stripe.webhooks.constructEvent(req.body, signature, process.env.STRIPE_WEBHOOK_SECRET);
+  if (event.type === "checkout.session.completed") {
+    const session = event.data.object;
+    const items = JSON.parse(session.metadata?.items_json || "[]");
+    database.prepare(`
+      INSERT INTO paid_orders
+      (id,session_id,payment_intent_id,user_id,status,amount_total,currency,items_json,customer_email,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(session_id) DO UPDATE SET
+        payment_intent_id=excluded.payment_intent_id,
+        status=excluded.status,
+        amount_total=excluded.amount_total,
+        customer_email=excluded.customer_email
+    `).run(
+      session.metadata?.order_id || crypto.randomUUID(),
+      session.id,
+      typeof session.payment_intent === "string" ? session.payment_intent : null,
+      session.metadata?.user_id || null,
+      session.payment_status === "paid" ? "paid" : "processing",
+      Number(session.amount_total || 0),
+      String(session.currency || "usd"),
+      JSON.stringify(items),
+      session.customer_details?.email || session.customer_email || null,
+      Date.now()
+    );
+  }
+  res.json({ received: true });
+}));
+
 app.use(express.json({ limit: "32kb" }));
 app.use(express.urlencoded({ extended: false, limit: "32kb" }));
 
@@ -611,6 +676,87 @@ async function finishOAuth(req, res) {
 
 app.get("/api/auth/oauth/:provider/callback", asyncRoute(finishOAuth));
 app.post("/api/auth/oauth/:provider/callback", asyncRoute(finishOAuth));
+
+app.post("/api/payments/checkout", requireUser, asyncRoute(async (req, res) => {
+  const stripe = getStripeClient();
+  const submittedItems = Array.isArray(req.body && req.body.items) ? req.body.items.slice(0, 50) : [];
+  if (!submittedItems.length) throw httpError(400, "Your cart is empty.");
+
+  const lineItems = [];
+  const verifiedItems = [];
+  for (const submitted of submittedItems) {
+    const gameId = String(submitted.gameId || "");
+    const format = String(submitted.format || "");
+    const quantity = Number(submitted.quantity);
+    const game = storefrontCatalog[gameId];
+    if (!game || !Number.isInteger(quantity) || quantity < 1 || quantity > 10) {
+      throw httpError(400, "The cart contains an invalid item.");
+    }
+    if (format !== "digital" && format !== "physical") throw httpError(400, "The cart contains an invalid format.");
+    const unitAmount = format === "digital" ? game.digital : game.physical;
+    if (!unitAmount) throw httpError(400, `${game.title} is not available in that format.`);
+    lineItems.push({
+      quantity,
+      price_data: {
+        currency: "usd",
+        unit_amount: unitAmount,
+        product_data: { name: `${game.title} - ${format === "digital" ? "Digital Download" : "Physical Disc"}` }
+      }
+    });
+    verifiedItems.push({ gameId, format, quantity, unitAmount });
+  }
+
+  const orderId = `HZ-${crypto.randomBytes(6).toString("hex").toUpperCase()}`;
+  const successUrl = new URL("/?page=payment-success", baseUrl);
+  successUrl.searchParams.set("session_id", "{CHECKOUT_SESSION_ID}");
+  const cancelUrl = new URL("/?page=cart&payment=cancelled", baseUrl);
+  const session = await stripe.checkout.sessions.create({
+    mode: "payment",
+    payment_method_types: ["card"],
+    line_items: lineItems,
+    success_url: successUrl.toString(),
+    cancel_url: cancelUrl.toString(),
+    customer_email: req.authUser.email,
+    metadata: {
+      order_id: orderId,
+      user_id: req.authUser.id,
+      items_json: JSON.stringify(verifiedItems)
+    }
+  });
+  res.json({ url: session.url, sessionId: session.id });
+}));
+
+app.get("/api/payments/session/:id", requireUser, asyncRoute(async (req, res) => {
+  const stripe = getStripeClient();
+  const session = await stripe.checkout.sessions.retrieve(req.params.id);
+  if (session.metadata?.user_id !== req.authUser.id) throw httpError(403, "That payment session does not belong to this account.");
+  const items = JSON.parse(session.metadata?.items_json || "[]");
+  if (session.payment_status === "paid") {
+    database.prepare(`
+      INSERT INTO paid_orders
+      (id,session_id,payment_intent_id,user_id,status,amount_total,currency,items_json,customer_email,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(session_id) DO UPDATE SET status=excluded.status, amount_total=excluded.amount_total
+    `).run(
+      session.metadata?.order_id || crypto.randomUUID(),
+      session.id,
+      typeof session.payment_intent === "string" ? session.payment_intent : null,
+      req.authUser.id,
+      "paid",
+      Number(session.amount_total || 0),
+      String(session.currency || "usd"),
+      JSON.stringify(items),
+      session.customer_details?.email || session.customer_email || req.authUser.email,
+      Date.now()
+    );
+  }
+  res.json({
+    paid: session.payment_status === "paid",
+    status: session.payment_status,
+    orderId: session.metadata?.order_id || null,
+    items
+  });
+}));
 
 app.get(["/", "/index.html"], (req, res) => res.sendFile(path.join(__dirname, "index.html")));
 app.get("/styles.css", (req, res) => res.sendFile(path.join(__dirname, "styles.css")));
